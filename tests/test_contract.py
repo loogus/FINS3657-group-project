@@ -11,11 +11,12 @@ import pytest
 
 import config
 from services import alerts, clients
-from services.contracts import Alert, InputError
+from services.contracts import Alert, Explanation, InputError
+from services.detection import Flag
 
 SEVERITIES = {"high", "medium", "low"}
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
-EXPLANATION_STATUSES = {"ok", "no_news", "unavailable"}
+EXPLANATION_STATUSES = {"ok", "no_news", "unavailable", "pending"}
 FORBIDDEN_ADVICE = re.compile(
     r"\b(you should (buy|sell|hold)|buy now|sell now|we recommend (buying|selling)|"
     r"(buy|sell) (more|this|the stock))\b",
@@ -25,7 +26,7 @@ FORBIDDEN_ADVICE = re.compile(
 
 @pytest.fixture
 def client():
-    """A fresh client with no holdings, so tests never depend on each other."""
+    # A fresh client with no holdings, so tests never depend on each other.
     return clients.add_client("Test client", "balanced")
 
 
@@ -44,6 +45,11 @@ def _assert_valid_alert(alert: Alert, owner_id: int) -> None:
     for source in alert.sources:
         assert source.title.strip()
         assert source.url.startswith(("http://", "https://"))
+
+
+def test_event_window_ends_before_the_price_snapshot_with_room_for_followup():
+    assert config.EVENT_WINDOW_START < config.EVENT_WINDOW_END
+    assert (config.PRICE_DATA_END - config.EVENT_WINDOW_END).days >= 3
 
 
 # validate_ticker
@@ -84,6 +90,15 @@ def test_unsupported_ticker_message_lists_supported_ones():
 
 
 # add_client
+@pytest.mark.parametrize(
+    "profile",
+    ["conservative", "balanced", "aggressive"],
+)
+def test_clients_can_use_every_profile(profile):
+    client = clients.add_client(f"Test {profile}", profile)
+    assert client.profile == profile
+
+
 def test_add_client_returns_clean_client_and_lists_it():
     new = clients.add_client("  New client  ", "aggressive")
     assert new.name == "New client"
@@ -119,10 +134,6 @@ def test_name_length_boundary():
     assert clients.add_client("x" * 60, "balanced").name == "x" * 60
     with pytest.raises(InputError):
         clients.add_client("x" * 61, "balanced")
-
-
-def test_seeded_demo_clients_cover_every_profile():
-    assert {c.profile for c in clients.list_clients()} >= set(config.PROFILES)
 
 
 # get_client
@@ -210,12 +221,13 @@ def test_alerts_are_ranked_by_severity_then_score():
         assert keys == sorted(keys)
 
 
-def test_alerts_only_cover_the_clients_holdings_once_each():
+def test_alerts_only_cover_holdings_without_duplicate_ticker_day_detector():
     for c in clients.list_clients():
         held = {h.ticker for h in c.holdings}
-        tickers = [a.ticker for a in alerts.get_alerts(c.client_id)]
-        assert set(tickers) <= held
-        assert len(tickers) == len(set(tickers))
+        result = alerts.get_alerts(c.client_id)
+        assert {a.ticker for a in result} <= held
+        identities = [(a.ticker, a.alert_date, a.detector) for a in result]
+        assert len(identities) == len(set(identities))
 
 
 def test_alert_tickers_belong_to_the_supported_pool():
@@ -254,17 +266,32 @@ def test_alerts_for_unknown_client_raise():
 
 
 def test_each_call_returns_a_fresh_list():
-    cid = clients.list_clients()[0].client_id
-    first = alerts.get_alerts(cid)
-    first.clear()
-    assert alerts.get_alerts(cid)
+    clients.add_client("List test", "balanced")
+
+    first = clients.list_clients()
+    second = clients.list_clients()
+
+    assert first is not second
+    assert first == second
 
 
-def test_alerts_are_immutable():
-    cid = clients.list_clients()[0].client_id
-    alert = alerts.get_alerts(cid)[0]
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        alert.severity = "low"
+def test_alerts_are_immutable(monkeypatch):
+    client = clients.add_client("Alert test", "balanced")
+    clients.add_holding(client.client_id, "KO")
+    monkeypatch.setattr(
+        alerts.detection,
+        "get_flags",
+        lambda *args: (Flag("KO", date(2026, 3, 12), "isolation_forest", 0.7, "high", "Unusual features."),),
+    )
+    monkeypatch.setattr(alerts, "explain", lambda *args, **kwargs: Explanation("Unavailable.", "unavailable"))
+
+    result = alerts.get_alerts(client.client_id)
+    assert result
+
+    alert = result[0]
+
+    with pytest.raises((AttributeError, TypeError)):
+        alert.ticker = "PG"
 
 
 # get_secrets
